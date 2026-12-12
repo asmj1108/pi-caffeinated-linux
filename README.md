@@ -118,6 +118,23 @@ npm run check   # tsc --noEmit
 The integration test takes a real inhibitor for a few hundred milliseconds and
 skips itself when logind is unavailable.
 
+## Releasing
+
+Releases are tagged by hand; there is no release automation and no publish
+step. Bump `version` in `package.json`, add a `CHANGELOG.md` entry, then:
+
+```sh
+npm test
+npm run check
+git commit -am "chore: release 0.2.0"
+git tag -a v0.2.0 -m v0.2.0
+git push origin main v0.2.0
+gh release create v0.2.0 --generate-notes
+```
+
+Tags are `vX.Y.Z` and are the refs users pin with
+`pi install git:github.com/asmj1108/pi-caffeinated-linux@v0.2.0`.
+
 ## Design notes
 
 - **Lifecycle, not a command.** A slash command has to be remembered and a

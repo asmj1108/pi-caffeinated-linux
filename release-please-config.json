@@ -1,9 +1,0 @@
-{
-  "initial-version": "0.0.1",
-  "packages": {
-    ".": {
-      "release-type": "node"
-    }
-  },
-  "include-component-in-tag": false
-}
