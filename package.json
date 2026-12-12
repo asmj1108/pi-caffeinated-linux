@@ -1,10 +1,10 @@
 {
-  "name": "@nimendra/pi-caffeinated-linux",
-  "version": "0.0.3",
-  "description": "Linux Pi extension that keeps the machine awake with systemd-inhibit while the agent is working.",
+  "name": "pi-caffeinated-linux",
+  "version": "0.1.0",
+  "description": "Keep a Linux machine awake while the Pi agent is working, using systemd-inhibit.",
   "type": "module",
   "license": "MIT",
-  "author": "NIMENDRA",
+  "author": "asmj1108",
   "keywords": [
     "pi-package",
     "pi-extension",
@@ -30,9 +30,7 @@
   },
   "scripts": {
     "check": "tsc --noEmit",
-    "test": "tsx --test test/*.test.ts",
-    "build": "echo 'pi loads this package directly via jiti; no build step required'",
-    "prepublishOnly": "npm run check && npm test"
+    "test": "tsx --test test/*.test.ts"
   },
   "files": [
     "README.md",
@@ -53,8 +51,5 @@
     "extensions": [
       "./caffeinate.ts"
     ]
-  },
-  "publishConfig": {
-    "access": "public"
   }
 }

@@ -1,7 +1,11 @@
 # pi-caffeinated-linux
 
-A Linux-only Pi extension that keeps the machine awake with `systemd-inhibit`
-for exactly as long as the agent is working.
+Keep a Linux machine awake for exactly as long as the Pi agent is working.
+
+Long agent runs outlive a laptop's suspend timer. This extension holds a
+`systemd-inhibit` lock for the duration of a run and drops it the moment the
+agent settles, so the machine never sleeps mid-turn and never stays awake
+afterwards either.
 
 ## Behavior
 
@@ -20,39 +24,54 @@ While held, the footer shows `[awake] idle+sleep blocked · <elapsed>`. Aborting
 a run with `Esc` releases the inhibitor like any other settle; the key is not
 intercepted.
 
-## Crash safety
+## Install
 
-The blocker is `systemd-inhibit … cat`, and the inhibitor lives exactly as long
-as the pipe on that process's stdin. If Pi exits for any reason — `SIGKILL`, an
-OOM kill, a closed terminal — the kernel closes the pipe, `cat` sees EOF, and
-the inhibitor is released. There is no signal handler to miss and no orphaned
-`sleep infinity` that can keep the machine awake after Pi is gone.
+Pi installs the package straight from this repository. Pin the release tag:
+
+```sh
+pi install git:github.com/asmj1108/pi-caffeinated-linux@v0.1.0
+```
+
+A source without a ref tracks `main`:
+
+```sh
+pi install git:github.com/asmj1108/pi-caffeinated-linux
+```
+
+Reload or restart Pi after installing, then check the result:
+
+```sh
+pi list
+pi update --extensions    # reconcile with the remote ref
+```
+
+Remove it with the same source string you installed:
+
+```sh
+pi remove git:github.com/asmj1108/pi-caffeinated-linux@v0.1.0
+```
 
 ## Requirements
 
 - Linux with `systemd-inhibit` on `PATH`
+- Pi 0.84 or newer (uses `agent_settled` and the `ui_prompt` events)
 - Node.js 22.12 or newer
-- No D-Bus session, tray, or desktop integration
+- No D-Bus session, tray, desktop integration, or runtime dependencies
 
-## Install
+## How it works
 
-From a checkout:
-
-```sh
-pi install /path/to/pi-caffeinated-linux
-```
-
-From npm:
+While a run is in flight, the extension spawns:
 
 ```sh
-pi install npm:@nimendra/pi-caffeinated-linux
+systemd-inhibit --what=idle:sleep --who=pi-caffeinated \
+  --why="Pi is working" --mode=block cat
 ```
 
-Reload or restart Pi after installing.
+`cat` reads its stdin and holds the inhibitor by staying alive. Releasing the
+lock is nothing more than closing that pipe, which is why there is no signal
+handling, no escalation timer, and no cleanup code to get wrong.
 
 ## What it blocks
-
-The inhibitor is `--what=idle:sleep --mode=block`:
 
 - `idle` — logind no longer treats the session as idle, so there is no idle
   suspend.
@@ -62,11 +81,18 @@ The inhibitor is `--what=idle:sleep --mode=block`:
 Not covered: screen blanking, DPMS, and the lock screen. Your desktop may still
 turn the display off; the machine itself stays awake.
 
-`--mode=block` is deliberate. A `block-weak` sleep inhibitor is documented as not
-enforced against "operations … owned by the user that also owns the inhibitor
-lock", which on a single-user desktop means the desktop's own automatic suspend
-still goes through and the machine sleeps anyway. `block` is the mode that
-actually holds.
+`--mode=block` is deliberate. A `block-weak` sleep inhibitor is documented as
+not enforced against "operations … owned by the user that also owns the
+inhibitor lock", which on a single-user desktop means the desktop's own
+automatic suspend still goes through and the machine sleeps anyway. `block` is
+the mode that actually holds.
+
+## Crash safety
+
+The inhibitor lives exactly as long as the pipe on the blocker's stdin. If Pi
+exits for any reason — `SIGKILL`, an OOM kill, a closed terminal — the kernel
+closes the pipe, `cat` sees EOF, and the lock is released. A crashed Pi cannot
+leave the machine unable to suspend.
 
 ## Diagnostics
 
@@ -74,18 +100,43 @@ actually holds.
 systemd-inhibit --list    # expect a pi-caffeinated row with idle:sleep
 ```
 
-If the footer never appears, check `command -v systemd-inhibit` and that the
-session runs systemd-logind. A failure is reported once per Pi process in the
-footer notification area.
+| Symptom | Check | Action |
+| --- | --- | --- |
+| Footer never shows `[awake]` | `command -v systemd-inhibit` | Install systemd; the session must run logind |
+| A warning appears instead | The footer notification text | The holder reports why it could not start, once per Pi process |
+| Lock still held after Pi is gone | `systemd-inhibit --list` | Report it; the pipe design should make this impossible |
+| Display turns off mid-run | Desktop power settings | Expected; `idle` does not cover DPMS or the lock screen |
 
-## License
+## Development
 
-MIT
+```sh
+npm ci
+npm test        # unit tests plus a real systemd-inhibit integration test
+npm run check   # tsc --noEmit
+```
 
-## Origin
+The integration test takes a real inhibitor for a few hundred milliseconds and
+skips itself when logind is unavailable.
 
-Fork of [nmdra/pi-caffeinated-linux](https://github.com/nmdra/pi-caffeinated-linux),
-itself a fork of
+## Design notes
+
+- **Lifecycle, not a command.** A slash command has to be remembered and a
+  global key binding costs you `Esc`. `agent_start` and `agent_settled` are the
+  events that actually describe "the agent is working".
+- **No tray.** The previous revision shipped a StatusNotifierItem service, a
+  `dbusmenu` implementation, and a `dbus-native` dependency — roughly 750 lines
+  and a D-Bus server inside the agent process, for a decoration. The footer
+  already shows the state where you are looking.
+- **No runtime dependencies.** Everything the extension needs is in Node's
+  standard library and the `systemd-inhibit` binary.
+
+## Credits
+
+This is a fork of [nmdra/pi-caffeinated-linux](https://github.com/nmdra/pi-caffeinated-linux),
+which is itself a fork of
 [tanishqkancharla/pi-caffeinated](https://github.com/tanishqkancharla/pi-caffeinated).
-This version replaces the `/caffeinate` command and the KDE StatusNotifier tray
-with lifecycle-driven inhibition and drops the `dbus-native` dependency.
+The `systemd-inhibit` invocation, the Linux PATH check, and the idea of
+verifying the lock against `systemd-inhibit --list` come from there, as does the
+initial KDE tray work that this fork removes. Thanks to both authors.
+
+MIT licensed; see [LICENSE](LICENSE).
