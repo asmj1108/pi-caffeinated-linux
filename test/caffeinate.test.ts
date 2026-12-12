@@ -1,493 +1,206 @@
 import { strict as assert } from "node:assert";
-import { EventEmitter } from "node:events";
 import { test } from "node:test";
-import type { ChildProcess } from "node:child_process";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { registerCaffeinate, type CaffeinateRuntime } from "../caffeinate.js";
-import type { KdeStatusNotifierOptions } from "../kde-status-notifier.js";
+import type {
+  ExtensionAPI,
+  ExtensionContext,
+} from "@earendil-works/pi-coding-agent";
+import { registerCaffeinate } from "../caffeinate.js";
+import type { Inhibitor } from "../linux-awake.js";
 
-class FakeChild extends EventEmitter {
-  exitCode: number | null = null;
-  signalCode: NodeJS.Signals | null = null;
-  signals: (NodeJS.Signals | undefined)[] = [];
+type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown;
 
-  kill(signal?: NodeJS.Signals): boolean {
-    this.signals.push(signal);
-    this.signalCode = signal ?? "SIGTERM";
-    this.emit("exit", null, this.signalCode);
-    return true;
+function createFakePi() {
+  const handlers = new Map<string, EventHandler[]>();
+
+  const pi = {
+    on(event: string, handler: EventHandler) {
+      const registered = handlers.get(event) ?? [];
+      registered.push(handler);
+      handlers.set(event, registered);
+      return () => undefined;
+    },
+  } as unknown as ExtensionAPI;
+
+  function emit(event: string, ctx: ExtensionContext): void {
+    const registered = handlers.get(event) ?? [];
+    assert.ok(registered.length > 0, `no handler registered for ${event}`);
+    for (const handler of registered) void handler({ type: event }, ctx);
   }
+
+  return { pi, emit };
 }
 
-class FakeTray {
-  readonly options: KdeStatusNotifierOptions;
-  startCount = 0;
-  stopCount = 0;
-  updates: unknown[] = [];
-
-  constructor(options: KdeStatusNotifierOptions) {
-    this.options = options;
-  }
-
-  async start(): Promise<boolean> {
-    this.startCount++;
-    return true;
-  }
-
-  update(update: unknown): void {
-    this.updates.push(update);
-  }
-
-  async stop(): Promise<void> {
-    this.stopCount++;
-  }
-}
-
-class DeferredTray extends FakeTray {
-  private resolveStart?: () => void;
-
-  override async start(): Promise<boolean> {
-    this.startCount++;
-    await new Promise<void>((resolve) => {
-      this.resolveStart = resolve;
-    });
-    return true;
-  }
-
-  resolvePendingStart(): void {
-    this.resolveStart?.();
-    this.resolveStart = undefined;
-  }
-}
-
-function createContext() {
+function createFakeContext() {
   const statuses: (string | undefined)[] = [];
-  const notices: string[] = [];
-  let escapeHandler:
-    | ((data: string) => { consume?: boolean } | undefined)
-    | undefined;
-  const context = {
+  const notifications: string[] = [];
+
+  const ctx = {
     hasUI: true,
     ui: {
-      setStatus: (_key: string, value: string | undefined) =>
-        statuses.push(value),
-      notify: (message: string) => notices.push(message),
-      theme: {
-        fg: (_color: string, text: string) => text,
+      theme: { fg: (_color: string, text: string) => text },
+      setStatus: (_key: string, text: string | undefined) => {
+        statuses.push(text);
       },
-      onTerminalInput: (handler: typeof escapeHandler) => {
-        escapeHandler = handler;
-        return () => {
-          escapeHandler = undefined;
-        };
+      notify: (message: string) => {
+        notifications.push(message);
       },
     },
   } as unknown as ExtensionContext;
 
+  return { ctx, statuses, notifications };
+}
+
+function createFakeInhibitor(options: { acquires?: boolean } = {}) {
+  const succeeds = options.acquires ?? true;
+  const calls = { acquire: 0, release: 0 };
+  let held = false;
+
+  const inhibitor: Inhibitor = {
+    get held() {
+      return held;
+    },
+    acquire() {
+      calls.acquire += 1;
+      if (succeeds) held = true;
+      return succeeds;
+    },
+    release() {
+      calls.release += 1;
+      held = false;
+    },
+  };
+
+  return { inhibitor, calls };
+}
+
+function setup(options: { acquires?: boolean; available?: boolean } = {}) {
+  const { pi, emit } = createFakePi();
+  const { ctx, statuses, notifications } = createFakeContext();
+  const fake = createFakeInhibitor({ acquires: options.acquires });
+  let reportError: ((error: Error) => void) | undefined;
+
+  registerCaffeinate(pi, {
+    createInhibitor: (inhibitorOptions) => {
+      reportError = inhibitorOptions.onError;
+      return fake.inhibitor;
+    },
+    isAvailable: () => options.available ?? true,
+    now: () => 1_000_000,
+  });
+
   return {
-    context,
+    emit,
+    ctx,
     statuses,
-    notices,
-    get escapeHandler() {
-      return escapeHandler;
-    },
+    notifications,
+    fail: (message: string) => reportError?.(new Error(message)),
+    ...fake,
   };
 }
 
-function createPi(
-  onCommand: (
-    handler: (_args: string, context: ExtensionContext) => Promise<void>,
-  ) => void,
-  onShutdown?: (handler: () => Promise<void>) => void,
-  onAgentSettled?: (handler: () => Promise<void>) => void,
-) {
-  return {
-    registerCommand: (
-      _name: string,
-      definition: {
-        handler: (_args: string, context: ExtensionContext) => Promise<void>;
-      },
-    ) => onCommand(definition.handler),
-    on: (event: string, handler: () => Promise<void>) => {
-      if (event === "session_shutdown") onShutdown?.(handler);
-      if (event === "agent_settled") onAgentSettled?.(handler);
-    },
-  } as never;
-}
+test("holds the inhibitor while the agent runs and releases on settle", () => {
+  const { emit, ctx, calls, inhibitor } = setup();
 
-function createRuntime(child: FakeChild, tray: FakeTray): CaffeinateRuntime {
-  return {
-    spawnProcess: (() => child as unknown as ChildProcess) as never,
-    createTray: () => tray,
-    registerProcessExit: false,
-  };
-}
+  emit("agent_start", ctx);
+  assert.equal(inhibitor.held, true);
+  assert.equal(calls.acquire, 1);
 
-test("keeps the colored footer and tray synchronized across command stop", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  let shutdownHandler: (() => Promise<void>) | undefined;
-  const child = new FakeChild();
-  const tray = new FakeTray({});
-  const pi = createPi(
-    (handler) => {
-      commandHandler = handler;
-    },
-    (handler) => {
-      shutdownHandler = handler;
-    },
-  );
-  const view = createContext();
-  registerCaffeinate(pi, createRuntime(child, tray));
-  assert.ok(commandHandler);
-
-  const startPromise = commandHandler!("", view.context);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(view.statuses.at(-1)?.startsWith("\uec15 [awake] "), true);
-  assert.equal(tray.startCount, 1);
-
-  await commandHandler!("", view.context);
-  await startPromise;
-  assert.equal(view.statuses.at(-1), undefined);
-  assert.equal(tray.stopCount, 1);
-  assert.deepEqual(child.signals, ["SIGTERM"]);
-
-  await shutdownHandler!();
-  assert.equal(tray.stopCount, 1);
+  emit("agent_settled", ctx);
+  assert.equal(inhibitor.held, false);
+  assert.equal(calls.release, 1);
 });
 
-test("auto mode stops when the agent settles", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  let settledHandler: (() => Promise<void>) | undefined;
-  const child = new FakeChild();
-  const tray = new FakeTray({});
-  const pi = createPi(
-    (handler) => {
-      commandHandler = handler;
-    },
-    undefined,
-    (handler) => {
-      settledHandler = handler;
-    },
-  );
-  const view = createContext();
-  registerCaffeinate(pi, createRuntime(child, tray));
+test("does not hold anything while the agent is idle", () => {
+  const { emit, ctx, calls } = setup();
 
-  const startPromise = commandHandler!("", view.context);
-  await new Promise((resolve) => setImmediate(resolve));
-  await settledHandler!();
-  await startPromise;
-
-  assert.equal(tray.stopCount, 1);
-  assert.deepEqual(child.signals, ["SIGTERM"]);
-  assert.equal(view.statuses.at(-1), undefined);
+  emit("ui_prompt_end", ctx);
+  assert.deepEqual(calls, { acquire: 0, release: 0 });
 });
 
-test("manual mode remains active after the agent settles", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  let settledHandler: (() => Promise<void>) | undefined;
-  const child = new FakeChild();
-  const tray = new FakeTray({});
-  const pi = createPi(
-    (handler) => {
-      commandHandler = handler;
-    },
-    undefined,
-    (handler) => {
-      settledHandler = handler;
-    },
-  );
-  const view = createContext();
-  registerCaffeinate(pi, createRuntime(child, tray));
+test("releases while waiting on a prompt and re-acquires after the answer", () => {
+  const { emit, ctx, calls, inhibitor } = setup();
 
-  const startPromise = commandHandler!("manual", view.context);
-  await new Promise((resolve) => setImmediate(resolve));
-  await settledHandler!();
-  assert.equal(tray.stopCount, 0);
-  assert.ok(view.statuses.at(-1)?.includes("[awake]"));
+  emit("agent_start", ctx);
+  emit("ui_prompt_start", ctx);
+  assert.equal(inhibitor.held, false, "a human answer may take a while");
 
-  await commandHandler!("", view.context);
-  await startPromise;
-  assert.equal(tray.stopCount, 1);
+  emit("ui_prompt_end", ctx);
+  assert.equal(inhibitor.held, true);
+  assert.equal(calls.acquire, 2);
 });
 
-test("Escape stops the active session and consumes the key", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  const child = new FakeChild();
-  const tray = new FakeTray({});
-  const pi = createPi((handler) => {
-    commandHandler = handler;
-  });
-  const view = createContext();
-  registerCaffeinate(pi, createRuntime(child, tray));
-  const startPromise = commandHandler!("", view.context);
-  await new Promise((resolve) => setImmediate(resolve));
+test("settling while a prompt waits does not re-acquire", () => {
+  const { emit, ctx, calls, inhibitor } = setup();
 
-  assert.equal(view.escapeHandler?.("\u001b")?.consume, true);
-  await startPromise;
-  assert.equal(tray.stopCount, 1);
+  emit("agent_start", ctx);
+  emit("ui_prompt_start", ctx);
+  emit("agent_settled", ctx);
+  emit("ui_prompt_end", ctx);
+
+  assert.equal(inhibitor.held, false);
+  assert.equal(calls.acquire, 1, "the finished run must not be revived");
 });
 
-test("cleans up the footer and tray when systemd-inhibit exits", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  const child = new FakeChild();
-  const tray = new FakeTray({});
-  const pi = createPi((handler) => {
-    commandHandler = handler;
-  });
-  const view = createContext();
-  registerCaffeinate(pi, createRuntime(child, tray));
+test("repeated agent starts do not spawn a second inhibitor", () => {
+  const { emit, ctx, calls } = setup();
 
-  const startPromise = commandHandler!("", view.context);
-  await new Promise((resolve) => setImmediate(resolve));
-  child.exitCode = 1;
-  child.emit("exit", 1, null);
+  emit("agent_start", ctx);
+  emit("agent_start", ctx);
 
-  await startPromise;
-  assert.equal(view.statuses.at(-1), undefined);
-  assert.equal(tray.stopCount, 1);
-  assert.ok(
-    view.notices.some((notice) => notice.includes("exited unexpectedly")),
-  );
+  assert.equal(calls.acquire, 1);
 });
 
-test("stops and cleans up when the session shuts down", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  let shutdownHandler: (() => Promise<void>) | undefined;
-  const child = new FakeChild();
-  const tray = new FakeTray({});
-  const pi = createPi(
-    (handler) => {
-      commandHandler = handler;
-    },
-    (handler) => {
-      shutdownHandler = handler;
-    },
-  );
-  const view = createContext();
-  registerCaffeinate(pi, createRuntime(child, tray));
+test("session shutdown releases the inhibitor", () => {
+  const { emit, ctx, calls, inhibitor } = setup();
 
-  const startPromise = commandHandler!("", view.context);
-  await new Promise((resolve) => setImmediate(resolve));
-  await shutdownHandler!();
-  await startPromise;
+  emit("agent_start", ctx);
+  assert.equal(inhibitor.held, true);
 
-  assert.equal(tray.stopCount, 1);
-  assert.deepEqual(child.signals, ["SIGTERM"]);
+  emit("session_shutdown", ctx);
+  assert.equal(inhibitor.held, false);
+  assert.equal(calls.release, 1);
 });
 
-test("stops from tray activation", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  const child = new FakeChild();
-  let tray: FakeTray | undefined;
-  const pi = createPi((handler) => {
-    commandHandler = handler;
-  });
-  const runtime: CaffeinateRuntime = {
-    spawnProcess: (() => child as unknown as ChildProcess) as never,
-    createTray: (options) => {
-      tray = new FakeTray(options);
-      return tray;
-    },
-    registerProcessExit: false,
-  };
-  const view = createContext();
-  registerCaffeinate(pi, runtime);
-  const startPromise = commandHandler!("", view.context);
-  await new Promise((resolve) => setImmediate(resolve));
+test("shows the awake status while holding and clears it afterwards", () => {
+  const { emit, ctx, statuses } = setup();
 
-  await tray!.options.onActivate?.();
-  await startPromise;
-  assert.equal(tray!.stopCount, 1);
-  assert.deepEqual(child.signals, ["SIGTERM"]);
+  emit("agent_start", ctx);
+  assert.equal(statuses.at(-1), "[awake] idle+sleep blocked · 0s");
+
+  emit("agent_settled", ctx);
+  assert.equal(statuses.at(-1), undefined);
 });
 
-test("reports a termination failure for a user-initiated stop", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  class FailedChild extends EventEmitter {
-    exitCode: number | null = null;
-    signalCode: NodeJS.Signals | null = null;
+test("surfaces a reported inhibitor failure only once", () => {
+  const { emit, ctx, fail, notifications } = setup();
 
-    kill(): boolean {
-      return false;
-    }
-  }
+  emit("agent_start", ctx);
+  fail("spawn systemd-inhibit ENOENT");
+  fail("spawn systemd-inhibit ENOENT");
 
-  const child = new FailedChild();
-  const tray = new FakeTray({});
-  const pi = createPi((handler) => {
-    commandHandler = handler;
-  });
-  const view = createContext();
-  registerCaffeinate(pi, {
-    spawnProcess: (() => child as unknown as ChildProcess) as never,
-    createTray: () => tray,
-    registerProcessExit: false,
-  });
-
-  const startPromise = commandHandler!("", view.context);
-  await new Promise((resolve) => setImmediate(resolve));
-  await commandHandler!("", view.context);
-  await startPromise;
-
-  assert.ok(
-    view.notices.some((notice) =>
-      notice.includes("Could not stop systemd-inhibit"),
-    ),
-  );
-  assert.equal(tray.stopCount, 1);
+  assert.deepEqual(notifications, [
+    "Cannot keep the machine awake: spawn systemd-inhibit ENOENT",
+  ]);
 });
 
-test("forwards a host termination signal after bounded cleanup", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  const child = new FakeChild();
-  const tray = new FakeTray({});
-  const handlers: Record<string, () => void> = {};
-  const forwarded: string[] = [];
-  const pi = createPi((handler) => {
-    commandHandler = handler;
-  });
-  const view = createContext();
-  registerCaffeinate(pi, {
-    ...createRuntime(child, tray),
-    registerProcessSignals: true,
-    registerSignal: (signal, handler) => {
-      handlers[signal] = handler;
-    },
-    sendSignal: (signal) => {
-      forwarded.push(signal);
-    },
-  });
+test("clears the awake status when the inhibitor dies under us", () => {
+  const { emit, ctx, statuses, fail } = setup();
 
-  const startPromise = commandHandler!("manual", view.context);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.ok(handlers.SIGTERM);
-  assert.ok(handlers.SIGINT);
+  emit("agent_start", ctx);
+  assert.equal(statuses.at(-1), "[awake] idle+sleep blocked · 0s");
 
-  handlers.SIGTERM!();
-  handlers.SIGTERM!();
-  await new Promise((resolve) => setImmediate(resolve));
-  await startPromise;
-
-  assert.deepEqual(forwarded, ["SIGTERM"]);
-  assert.deepEqual(child.signals, ["SIGTERM"]);
-  assert.equal(tray.stopCount, 1);
-  assert.equal(view.statuses.at(-1), undefined);
+  fail("systemd-inhibit exited (code 1)");
+  assert.equal(statuses.at(-1), undefined);
 });
 
-test("waits for force-kill before forwarding a host signal", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  class StubbornChild extends EventEmitter {
-    exitCode: number | null = null;
-    signalCode: NodeJS.Signals | null = null;
-    signals: (NodeJS.Signals | undefined)[] = [];
+test("notifies once when systemd-inhibit is missing", () => {
+  const { emit, ctx, notifications, calls } = setup({ available: false });
 
-    kill(signal?: NodeJS.Signals): boolean {
-      this.signals.push(signal);
-      if (signal === "SIGKILL") {
-        this.signalCode = signal;
-        this.emit("exit", null, signal);
-      }
-      return true;
-    }
-  }
+  emit("agent_start", ctx);
+  emit("agent_settled", ctx);
+  emit("agent_start", ctx);
 
-  const child = new StubbornChild();
-  const tray = new FakeTray({});
-  const handlers: Record<string, () => void> = {};
-  const forwarded: string[] = [];
-  const pi = createPi((handler) => {
-    commandHandler = handler;
-  });
-  const view = createContext();
-  registerCaffeinate(pi, {
-    spawnProcess: (() => child as unknown as ChildProcess) as never,
-    createTray: () => tray,
-    registerProcessExit: false,
-    registerProcessSignals: true,
-    registerSignal: (signal, handler) => {
-      handlers[signal] = handler;
-    },
-    sendSignal: (signal) => forwarded.push(signal),
-  });
-
-  const startPromise = commandHandler!("manual", view.context);
-  await new Promise((resolve) => setImmediate(resolve));
-  handlers.SIGTERM!();
-  for (let attempt = 0; attempt < 20 && forwarded.length === 0; attempt += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 50));
-  }
-  await startPromise;
-
-  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
-  assert.deepEqual(forwarded, ["SIGTERM"]);
-  assert.equal(tray.stopCount, 1);
-});
-
-test("cleans up when the inhibitor exits during tray startup", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  const child = new FakeChild();
-  const tray = new DeferredTray({});
-  const pi = createPi((handler) => {
-    commandHandler = handler;
-  });
-  const view = createContext();
-  registerCaffeinate(pi, {
-    spawnProcess: (() => child as unknown as ChildProcess) as never,
-    createTray: () => tray,
-    registerProcessExit: false,
-  });
-
-  const startPromise = commandHandler!("", view.context);
-  await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(tray.startCount, 1);
-  child.exitCode = 1;
-  child.emit("exit", 1, null);
-  assert.equal(tray.stopCount, 1);
-
-  tray.resolvePendingStart();
-  await startPromise;
-  assert.equal(view.statuses.at(-1), undefined);
-});
-
-test("reports a spawn failure without creating an active session", async () => {
-  let commandHandler:
-    | ((_args: string, context: ExtensionContext) => Promise<void>)
-    | undefined;
-  const pi = createPi((handler) => {
-    commandHandler = handler;
-  });
-  const runtime: CaffeinateRuntime = {
-    spawnProcess: (() => {
-      throw new Error("spawn failed");
-    }) as never,
-    registerProcessExit: false,
-  };
-  const view = createContext();
-  registerCaffeinate(pi, runtime);
-
-  await commandHandler!("", view.context);
-  assert.ok(view.notices.some((notice) => notice.includes("Could not start")));
-  assert.equal(view.statuses.length, 0);
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0]!, /systemd-inhibit was not found on PATH/);
+  assert.equal(calls.acquire, 0);
 });

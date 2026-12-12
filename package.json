@@ -1,7 +1,7 @@
 {
   "name": "@nimendra/pi-caffeinated-linux",
   "version": "0.0.3",
-  "description": "Linux Pi extension that keeps the machine awake with systemd-inhibit and shows Pi and KDE status indicators.",
+  "description": "Linux Pi extension that keeps the machine awake with systemd-inhibit while the agent is working.",
   "type": "module",
   "license": "MIT",
   "author": "NIMENDRA",
@@ -10,21 +10,20 @@
     "pi-extension",
     "caffeinate",
     "linux",
-    "kde",
     "systemd",
-    "status-notifier",
-    "coffee"
+    "sleep",
+    "power"
   ],
   "os": [
     "linux"
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/nmdra/pi-caffeinated-linux.git"
+    "url": "git+https://github.com/asmj1108/pi-caffeinated-linux.git"
   },
-  "homepage": "https://github.com/nmdra/pi-caffeinated-linux#readme",
+  "homepage": "https://github.com/asmj1108/pi-caffeinated-linux#readme",
   "bugs": {
-    "url": "https://github.com/nmdra/pi-caffeinated-linux/issues"
+    "url": "https://github.com/asmj1108/pi-caffeinated-linux/issues"
   },
   "engines": {
     "node": ">=22.12.0"
@@ -39,19 +38,13 @@
     "README.md",
     "LICENSE",
     "caffeinate.ts",
-    "linux-awake.ts",
-    "kde-status-notifier.ts"
+    "linux-awake.ts"
   ],
-  "dependencies": {
-    "dbus-native": "^0.15.2"
-  },
   "peerDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*"
+    "@earendil-works/pi-coding-agent": ">=0.84.0"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "*",
-    "@earendil-works/pi-tui": "*",
+    "@earendil-works/pi-coding-agent": "^1.8.0",
     "@types/node": "^24.0.0",
     "tsx": "^4.23.13",
     "typescript": "^5.8.3"

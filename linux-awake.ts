@@ -1,42 +1,135 @@
-/** Linux systemd-inhibit backend and shared awake-session formatting. */
+/** Linux systemd-inhibit backend: hold an inhibitor while Pi is working. */
 
 import { accessSync, constants, statSync } from "node:fs";
 import { delimiter, join } from "node:path";
-import type { ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 
-export type AwakeCommand = {
-  cmd: string;
-  args: string[];
-  label: string;
-  awakeMessage: string;
-};
-
-export const LINUX_AWAKE_COMMAND: AwakeCommand = {
+/**
+ * The blocker command reads its stdin until EOF instead of sleeping forever.
+ * The kernel closes that pipe when Pi exits for any reason, including SIGKILL,
+ * so a crash cannot leave an orphan that keeps the machine awake. Releasing the
+ * inhibitor is therefore just `stdin.end()`: no signals, no escalation timer.
+ */
+export const INHIBIT_COMMAND = {
   cmd: "systemd-inhibit",
   args: [
     "--what=idle:sleep",
     "--who=pi-caffeinated",
-    "--why=Keeping the machine awake from Pi",
+    "--why=Pi is working",
     "--mode=block",
-    "sleep",
-    "infinity",
+    "cat",
   ],
   label: "systemd-inhibit",
-  awakeMessage: "Idle and sleep are inhibited by systemd.",
 };
 
-export const AWAKE_QUOTES = [
-  "Sleep is overrated",
-  "The idle police lost",
-  "Still brewing",
-  "Your laptop is on duty",
-  "Caffeine beats hibernation",
-] as const;
+export type InhibitCommand = { cmd: string; args: string[]; label?: string };
 
-/** Select one short status quote for the lifetime of an awake session. */
-export function selectAwakeQuote(randomValue = Math.random()): string {
-  const bounded = Math.max(0, Math.min(0.999999, randomValue));
-  return AWAKE_QUOTES[Math.floor(bounded * AWAKE_QUOTES.length)]!;
+export type InhibitSpawnOptions = { stdio: ("pipe" | "ignore")[] };
+
+export type InhibitSpawn = (
+  command: string,
+  args: string[],
+  options: InhibitSpawnOptions,
+) => ChildProcess;
+
+export type SleepInhibitorOptions = {
+  command?: InhibitCommand;
+  spawnProcess?: InhibitSpawn;
+  /** Called when the blocker fails to start or exits while still needed. */
+  onError?: (error: Error) => void;
+};
+
+export interface Inhibitor {
+  readonly held: boolean;
+  acquire(): boolean;
+  release(): void;
+}
+
+/**
+ * A single inhibitor process, held for as long as it is needed.
+ *
+ * `acquire()` and `release()` are synchronous: spawning is the only work, and
+ * spawn failures that cannot be reported synchronously arrive through
+ * `onError`, at which point `held` is already false again.
+ */
+export class SleepInhibitor implements Inhibitor {
+  private child: ChildProcess | null = null;
+  private readonly command: InhibitCommand;
+  private readonly spawnProcess: InhibitSpawn;
+  private readonly onError?: (error: Error) => void;
+
+  public constructor(options: SleepInhibitorOptions = {}) {
+    this.command = options.command ?? INHIBIT_COMMAND;
+    this.spawnProcess = options.spawnProcess ?? (spawn as InhibitSpawn);
+    this.onError = options.onError;
+  }
+
+  public get held(): boolean {
+    return this.child !== null;
+  }
+
+  /** The systemd-inhibit process id, as shown by `systemd-inhibit --list`. */
+  public get pid(): number | undefined {
+    return this.child?.pid;
+  }
+
+  public acquire(): boolean {
+    if (this.child) return true;
+
+    let child: ChildProcess;
+    try {
+      child = this.spawnProcess(this.command.cmd, this.command.args, {
+        stdio: ["pipe", "ignore", "ignore"],
+      });
+    } catch (error) {
+      this.report(error);
+      return false;
+    }
+
+    this.child = child;
+    // A blocker that exits before we release closes the pipe first; the write
+    // side must not turn that into an unhandled stream error.
+    child.stdin?.on("error", () => undefined);
+
+    child.once("error", (error) => {
+      if (this.child !== child) return;
+      this.child = null;
+      this.report(error);
+    });
+    child.once("exit", (code, signal) => {
+      if (this.child !== child) return;
+      this.child = null;
+      this.report(
+        new Error(
+          `${this.command.label ?? this.command.cmd} exited (${signal ?? `code ${code ?? "unknown"}`})`,
+        ),
+      );
+    });
+
+    return true;
+  }
+
+  public release(): void {
+    const child = this.child;
+    if (!child) return;
+
+    // Clear the reference first: the exit handler treats a still-current child
+    // as an unexpected exit, and this one is expected.
+    this.child = null;
+    try {
+      child.stdin?.end();
+    } catch {
+      // The pipe is already gone, and with it the inhibitor.
+    }
+  }
+
+  private report(error: unknown): void {
+    try {
+      this.onError?.(error instanceof Error ? error : new Error(String(error)));
+    } catch {
+      // Diagnostics must never break the extension.
+    }
+  }
 }
 
 /** Check whether a Linux command can be found on the supplied PATH. */
@@ -57,77 +150,6 @@ export function isExecutableAvailable(
   });
 }
 
-export type ProcessTerminationResult = {
-  termSent: boolean;
-  escalationScheduled: boolean;
-  forceKillTimer: ReturnType<typeof setTimeout> | null;
-  errors: Error[];
-};
-
-export type TerminateProcessOptions = {
-  onError?: (error: Error) => void;
-};
-
-function terminationError(signal: NodeJS.Signals, error?: unknown): Error {
-  if (error instanceof Error) {
-    return error;
-  }
-  if (error !== undefined) {
-    return new Error(String(error));
-  }
-  return new Error(`Could not send ${signal} to systemd-inhibit`);
-}
-
-/**
- * Ask an active child process to exit and escalate if it does not respond.
- * Signal failures are returned instead of being mistaken for successful
- * cleanup. The caller owns the returned timer and should clear it on exit.
- */
-export function terminateProcess(
-  proc: ChildProcess,
-  forceAfterMs = 500,
-  options: TerminateProcessOptions = {},
-): ProcessTerminationResult {
-  const result: ProcessTerminationResult = {
-    termSent: false,
-    escalationScheduled: false,
-    forceKillTimer: null,
-    errors: [],
-  };
-  const reportError = (signal: NodeJS.Signals, error?: unknown): void => {
-    const diagnostic = terminationError(signal, error);
-    result.errors.push(diagnostic);
-    options.onError?.(diagnostic);
-  };
-
-  if (proc.exitCode !== null || proc.signalCode !== null) return result;
-
-  try {
-    if (!proc.kill("SIGTERM")) {
-      reportError("SIGTERM");
-      return result;
-    }
-    result.termSent = true;
-  } catch (error) {
-    reportError("SIGTERM", error);
-    return result;
-  }
-  if (proc.exitCode !== null || proc.signalCode !== null) return result;
-
-  result.forceKillTimer = setTimeout(() => {
-    result.forceKillTimer = null;
-    if (proc.exitCode !== null || proc.signalCode !== null) return;
-    try {
-      if (!proc.kill("SIGKILL")) reportError("SIGKILL");
-    } catch (error) {
-      reportError("SIGKILL", error);
-    }
-  }, forceAfterMs);
-  result.escalationScheduled = true;
-  result.forceKillTimer.unref?.();
-  return result;
-}
-
 export function formatElapsed(startTime: number, now = Date.now()): string {
   const elapsed = Math.max(0, Math.floor((now - startTime) / 1000));
   const hrs = Math.floor(elapsed / 3600);
@@ -139,14 +161,6 @@ export function formatElapsed(startTime: number, now = Date.now()): string {
   return `${secs}s`;
 }
 
-export function formatAwakeStatus(
-  startTime: number,
-  now = Date.now(),
-  quote = AWAKE_QUOTES[0],
-): string {
-  return `[awake] ${quote} · ${formatElapsed(startTime, now)}`;
-}
-
-export function formatTrayTooltip(startTime: number, now = Date.now()): string {
-  return `Awake · idle and sleep blocked · ${formatElapsed(startTime, now)}`;
+export function formatAwakeStatus(startTime: number, now = Date.now()): string {
+  return `[awake] idle+sleep blocked · ${formatElapsed(startTime, now)}`;
 }

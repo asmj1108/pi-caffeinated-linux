@@ -1,86 +1,91 @@
 # pi-caffeinated-linux
 
-A Linux-only Pi extension that keeps the machine awake with `systemd-inhibit`.
+A Linux-only Pi extension that keeps the machine awake with `systemd-inhibit`
+for exactly as long as the agent is working.
 
-![pi-caffeinated-linux overview](assets/caffeinate-overview.svg)
+## Behavior
 
-## Features
+Inhibition follows the agent lifecycle. There is no command to run and no key to
+press.
 
-- `/caffeinate` keeps the machine awake until the current Pi task settles
-- `/caffeinate manual` keeps it awake until you stop it yourself
-- Colored live Pi footer status with a short random coffee quote, for example
-  ` [awake] Still brewing · <elapsed>`
-- Press `Esc` or run `/caffeinate` again to stop
-- KDE Plasma tray indicator through the StatusNotifierItem D-Bus protocol
-- Click the tray indicator or choose **Stop keeping awake** from its menu
-- Cleans up the inhibitor and indicators when Pi shuts down
+| Pi state | Inhibitor |
+| --- | --- |
+| An agent run starts (`agent_start`) | held |
+| A blocking extension prompt waits for your answer | released |
+| You answer the prompt | held again |
+| The run settles, including abort or error (`agent_settled`) | released |
+| Pi shuts down (`session_shutdown`) | released |
+
+While held, the footer shows `[awake] idle+sleep blocked · <elapsed>`. Aborting
+a run with `Esc` releases the inhibitor like any other settle; the key is not
+intercepted.
+
+## Crash safety
+
+The blocker is `systemd-inhibit … cat`, and the inhibitor lives exactly as long
+as the pipe on that process's stdin. If Pi exits for any reason — `SIGKILL`, an
+OOM kill, a closed terminal — the kernel closes the pipe, `cat` sees EOF, and
+the inhibitor is released. There is no signal handler to miss and no orphaned
+`sleep infinity` that can keep the machine awake after Pi is gone.
 
 ## Requirements
 
-- Pi coding agent extension runtime
-- Linux with `systemd-inhibit` available on `PATH`
+- Linux with `systemd-inhibit` on `PATH`
 - Node.js 22.12 or newer
-- A D-Bus session bus for the optional KDE tray indicator
-
-The extension uses this systemd command:
-
-```text
-systemd-inhibit --what=idle:sleep --who=pi-caffeinated \
-  --why="Keeping the machine awake from Pi" --mode=block sleep infinity
-```
-
-The `idle` lock prevents automatic idle handling. The `sleep` lock prevents user-requested suspend and hibernation. The tray indicator is optional; the Pi status and systemd inhibitor continue to work when no StatusNotifier host is available.
+- No D-Bus session, tray, or desktop integration
 
 ## Install
+
+From a checkout:
+
+```sh
+pi install /path/to/pi-caffeinated-linux
+```
+
+From npm:
 
 ```sh
 pi install npm:@nimendra/pi-caffeinated-linux
 ```
 
-Restart/Reload Pi after installing or updating the extension.
+Reload or restart Pi after installing.
 
-## Usage
+## What it blocks
 
-Run the command inside Pi:
+The inhibitor is `--what=idle:sleep --mode=block`:
 
-```text
-/caffeinate          # automatic: stop when the Pi task settles
-/caffeinate manual   # manual: stay active until stopped
-```
+- `idle` — logind no longer treats the session as idle, so there is no idle
+  suspend.
+- `sleep` — suspend and hibernation requests that go through logind are refused
+  while the agent works, including lid-close and desktop-initiated suspend.
 
-`/caffeinate` is also accepted as `/caffeinate auto`. Automatic mode stops when Pi has finished the agent response, tool calls, retries, compaction, and queued follow-up work. Manual mode remains active until `Esc`, `/caffeinate`, the KDE tray indicator, or Pi shutdown stops it.
+Not covered: screen blanking, DPMS, and the lock screen. Your desktop may still
+turn the display off; the machine itself stays awake.
 
-While active:
-
-- Pi shows a colored status such as ` [awake] Still brewing · <elapsed>` in the
-  footer. The quote is selected once when the session starts, so it does not
-  flicker every second.
-- KDE Plasma shows an active coffee indicator in the system tray when a
-  StatusNotifier host is available.
-
-Stop either mode with `Esc`, by running `/caffeinate` again, by clicking the
-KDE tray indicator, or by choosing **Stop keeping awake** from its menu.
+`--mode=block` is deliberate. A `block-weak` sleep inhibitor is documented as not
+enforced against "operations … owned by the user that also owns the inhibitor
+lock", which on a single-user desktop means the desktop's own automatic suspend
+still goes through and the machine sleeps anyway. `block` is the mode that
+actually holds.
 
 ## Diagnostics
 
-List active systemd inhibitors with:
-
 ```sh
-systemd-inhibit --list
+systemd-inhibit --list    # expect a pi-caffeinated row with idle:sleep
 ```
 
-Look for an entry with `pi-caffeinated` and both `idle` and `sleep` (the order may appear as `sleep:idle`). If `systemd-inhibit` is not found, install the systemd package for your distribution. If the KDE tray indicator is unavailable, check that a user D-Bus session and a Plasma StatusNotifier host are running; the colored Pi footer status remains available without them.
-
-### Troubleshooting
-
-| Symptom                       | Check                                                                    | Action                                                                            |
-| ----------------------------- | ------------------------------------------------------------------------ | --------------------------------------------------------------------------------- |
-| Footer status does not start  | `command -v systemd-inhibit`                                             | Install systemd or use a systemd-based Linux session.                             |
-| Inhibitor exits unexpectedly  | `systemd-inhibit --list`                                                 | Restart the command and check the reported exit reason.                           |
-| Stop reports a signal failure | Process permissions and `systemd-inhibit --list`                         | End the stale process manually if required, then restart Pi.                      |
-| Tray is unavailable           | `echo "$DBUS_SESSION_BUS_ADDRESS"`; check the Plasma StatusNotifier host | The footer and inhibitor still work; restore the user D-Bus session for the tray. |
-| Tray registration fails       | `qdbus6 --session`                                                       | Check the KDE/freedesktop StatusNotifierWatcher and retry Pi.                     |
+If the footer never appears, check `command -v systemd-inhibit` and that the
+session runs systemd-logind. A failure is reported once per Pi process in the
+footer notification area.
 
 ## License
 
 MIT
+
+## Origin
+
+Fork of [nmdra/pi-caffeinated-linux](https://github.com/nmdra/pi-caffeinated-linux),
+itself a fork of
+[tanishqkancharla/pi-caffeinated](https://github.com/tanishqkancharla/pi-caffeinated).
+This version replaces the `/caffeinate` command and the KDE StatusNotifier tray
+with lifecycle-driven inhibition and drops the `dbus-native` dependency.
